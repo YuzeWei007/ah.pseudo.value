@@ -12,7 +12,7 @@ The primary workflow has three entry scripts:
 
 The statistical helper functions are in `R/utility.R`.
 
-All commands below are run from this folder.
+All commands below are run from the repository root.
 
 ## Repository structure
 
@@ -27,9 +27,11 @@ All commands below are run from this folder.
 │   └── make_table3.R
 ├── analysis/
 │   └── run_poplar_analysis.R
-└── tests/
-    ├── run_tests.R
-    └── testthat/
+├── tests/
+│   ├── run_tests.R
+│   └── testthat/
+├── figures/        # PDF figures and tables from earlier runs
+└── scripts/        # earlier exploratory and development scripts
 ```
 
 Simulation output CSV files are not distributed in the repository.
