@@ -1,13 +1,13 @@
 # ============================================================
 # POPLAR data analysis for our method
-# PO-only / AH-only / Stacked-GMM-AH / group-specific PO extensions
+# PO-only / AH-Ind / Stacked-GMM-AH / group-specific PO extensions
 #
 # Purpose:
 #   Apply our proposed real-data analysis pipeline to the POPLAR OS data.
 #
 # Methods:
 #   1. PO-only
-#   2. AH-only, independent-censoring AH regression
+#   2. AH-Ind, independent-censoring AH regression
 #   3. Stacked-GMM-PO-AH
 #   4. PO-GS, treatment-group-specific PO
 #   5. PO-GS-QC, censoring-risk-quartile group-specific PO
@@ -25,7 +25,7 @@
 #       moment_AHCox()
 #       standardize_moment()
 #       numerical_jacobian()
-#       safe_solve()
+#       fit_GMM_AHCox_with_se()
 #       is_bad_beta()
 #   - The real-data wrapper functions are defined inside this script.
 #
@@ -41,7 +41,7 @@
 #   5. full method comparison table
 #   6. treatment-effect table
 #   7. average-subject AH table
-#   8. saved fit object
+#   8. primary table, bootstrap SEs and group descriptives (no raw fit archive)
 # ============================================================
 
 rm(list = ls())
@@ -59,7 +59,7 @@ command_args <- commandArgs(trailingOnly = FALSE)
 file_arg <- grep("^--file=", command_args, value = TRUE)
 
 if (length(file_arg) > 0) {
-  script_file <- normalizePath(sub("^--file=", "", file_arg[1]))
+  script_file <- normalizePath(gsub("~+~", " ", sub("^--file=", "", file_arg[1]), fixed = TRUE))
 } else {
   script_file <- tryCatch(
     normalizePath(sys.frame(1)$ofile),
@@ -93,9 +93,10 @@ if (!file.exists(excel_file)) {
   )
 }
 
+excel_file <- normalizePath(excel_file, mustWork = TRUE)
 output_dir <- Sys.getenv(
   "POPLAR_OUTPUT_DIR",
-  unset = file.path(project_dir, "results", "poplar")
+  unset = file.path(path.expand("~"), "AH_private_results", format(Sys.time(), "%Y%m%d_%H%M%S"))
 )
 dir.create(output_dir, recursive = TRUE, showWarnings = FALSE)
 setwd(output_dir)
@@ -159,41 +160,41 @@ print_raw_coding_tables <- function(D) {
   cat("\n============================================================\n")
   cat("Raw variable tables for coding check\n")
   cat("============================================================\n")
-  
+
   cat("\nTRT01P:\n")
   print(table(D$TRT01P, useNA = "always"))
-  
+
   cat("\nSEX:\n")
   print(table(D$SEX, useNA = "always"))
-  
+
   cat("\nHIST:\n")
   print(table(D$HIST, useNA = "always"))
-  
+
   cat("\nECOGGR:\n")
   print(table(D$ECOGGR, useNA = "always"))
-  
+
   cat("\nrace2:\n")
   print(table(D$race2, useNA = "always"))
-  
+
   cat("\nOS.CNSR:\n")
   print(table(D$OS.CNSR, useNA = "always"))
-  
+
   cat("\nOS summary:\n")
   print(summary(D$OS))
 }
 
 select_estimable_covariates <- function(dat, candidate_covariates, force_keep = "trt") {
   selected <- candidate_covariates
-  
+
   unique_counts <- sapply(dat[, selected, drop = FALSE], function(x) length(unique(x)))
   constant_vars <- names(unique_counts)[unique_counts < 2]
-  
+
   if (length(constant_vars) > 0) {
     cat("\nWARNING: Dropping constant covariates:\n")
     print(constant_vars)
     selected <- setdiff(selected, constant_vars)
   }
-  
+
   if (!(force_keep %in% selected)) {
     stop(
       paste0(
@@ -202,32 +203,32 @@ select_estimable_covariates <- function(dat, candidate_covariates, force_keep = 
       )
     )
   }
-  
+
   repeat {
     Z_tmp <- cbind(Intercept = 1, as.matrix(dat[, selected, drop = FALSE]))
     storage.mode(Z_tmp) <- "numeric"
-    
+
     qr_rank <- qr(Z_tmp)$rank
-    
+
     if (qr_rank == ncol(Z_tmp)) {
       break
     }
-    
+
     drop_candidates <- setdiff(selected, force_keep)
-    
+
     if (length(drop_candidates) == 0) {
       stop("\nDesign matrix remains rank deficient even after keeping only treatment.")
     }
-    
+
     var_to_drop <- tail(drop_candidates, 1)
-    
+
     cat("\nWARNING: Design matrix is rank deficient.\n")
     cat("Dropping covariate to restore full rank:\n")
     print(var_to_drop)
-    
+
     selected <- setdiff(selected, var_to_drop)
   }
-  
+
   selected
 }
 
@@ -243,16 +244,16 @@ make_display_labels <- function(selected_covariates) {
     age = "Age (year)",
     male = "Male vs. female",
     squamous = "Squamous vs. other",
-    ecog1 = "ECOG PS (0 vs. >=1)",
+    ecog1 = "ECOG PS (>=1 vs. 0)",
     white = "White vs. non-White"
   )
-  
-  c("Intercept", unname(label_map[selected_covariates]))
+
+  c("Intercept (baseline AH per month)", unname(label_map[selected_covariates]))
 }
 
 make_km_plot <- function(dat, output_file) {
   fit <- survfit(Surv(time, status) ~ trt, data = dat)
-  
+
   pdf(output_file, width = 7, height = 5)
   plot(
     fit,
@@ -268,14 +269,14 @@ make_km_plot <- function(dat, output_file) {
     bty = "n"
   )
   dev.off()
-  
+
   invisible(fit)
 }
 
 make_risk_set_table <- function(dat, tau_values = c(12, 18, 20, 21, 24, 25)) {
   fit <- survfit(Surv(time, status) ~ 1, data = dat)
   ss <- summary(fit, times = tau_values)
-  
+
   data.frame(
     Tau = ss$time,
     N_risk = ss$n.risk,
@@ -291,10 +292,10 @@ fit_cox_reference <- function(dat, selected_covariates) {
       paste(selected_covariates, collapse = " + ")
     )
   )
-  
+
   fit <- coxph(fmla, data = dat)
   s <- summary(fit)
-  
+
   out <- data.frame(
     Variable = rownames(s$coef),
     HR = s$coef[, "exp(coef)"],
@@ -303,23 +304,25 @@ fit_cox_reference <- function(dat, selected_covariates) {
     P_value = s$coef[, "Pr(>|z|)"],
     stringsAsFactors = FALSE
   )
-  
+
   list(fit = fit, table = out)
 }
 
-check_censoring_association <- function(dat, selected_covariates) {
-  dat$censor_status <- 1 - dat$status
-  
+check_censoring_association <- function(dat, selected_covariates, tau) {
+  dat$censor_status <- censor_event(dat$time, dat$status, tau)
+  dat$time <- pmin(dat$time, tau)
+  if (!any(dat$censor_status == 1)) return(list(table = data.frame(Note = "No pre-tau censoring")))
+
   fmla <- as.formula(
     paste0(
       "Surv(time, censor_status) ~ ",
       paste(selected_covariates, collapse = " + ")
     )
   )
-  
+
   fit <- coxph(fmla, data = dat)
   s <- summary(fit)
-  
+
   out <- data.frame(
     Variable = rownames(s$coef),
     HR_for_censoring = s$coef[, "exp(coef)"],
@@ -328,450 +331,108 @@ check_censoring_association <- function(dat, selected_covariates) {
     P_value = s$coef[, "Pr(>|z|)"],
     stringsAsFactors = FALSE
   )
-  
+
   list(fit = fit, table = out)
 }
 
 check_PH_for_treatment <- function(dat) {
   fit <- coxph(Surv(time, status) ~ trt, data = dat)
   zph <- cox.zph(fit)
-  
+
   out <- data.frame(
     Test = rownames(zph$table),
     Chisq = zph$table[, "chisq"],
     P_value = zph$table[, "p"],
     stringsAsFactors = FALSE
   )
-  
+
   list(fit = fit, zph = zph, table = out)
 }
 
 # ============================================================
-# 3. Generic GMM functions for real data
-# ============================================================
-
-get_center_generic <- function(Z) {
-  as.numeric(colMeans(Z[, -1, drop = FALSE], na.rm = TRUE))
+# The AH-Ind arm uses KM, not the QC Cox model. Hold the covariate list fixed.
+make_censoring_lp_quantile_group_real <- function(dat, selected_covariates, tau, n_groups = 4L) {
+  qc_strata(dat$time, dat$status, tau, dat[, selected_covariates, drop = FALSE], n_groups)
 }
 
-make_Z_centered_generic <- function(Z_raw, center_vec) {
-  Zc <- Z_raw
-  Zc[, -1] <- sweep(Z_raw[, -1, drop = FALSE], 2, center_vec, "-")
-  colnames(Zc) <- colnames(Z_raw)
-  Zc
-}
-
-raw_beta_to_centered_generic <- function(beta_raw, center_vec) {
-  beta_c <- beta_raw
-  beta_c[1] <- beta_raw[1] + sum(center_vec * beta_raw[-1])
-  beta_c[-1] <- beta_raw[-1]
-  names(beta_c) <- names(beta_raw)
-  beta_c
-}
-
-centered_beta_to_raw_generic <- function(beta_c, center_vec) {
-  beta_raw <- beta_c
-  beta_raw[1] <- beta_c[1] - sum(center_vec * beta_c[-1])
-  beta_raw[-1] <- beta_c[-1]
-  names(beta_raw) <- names(beta_c)
-  beta_raw
-}
-
-centered_var_to_raw_generic <- function(V_c, center_vec) {
-  p <- nrow(V_c)
-  L <- diag(p)
-  L[1, -1] <- -center_vec
-  L %*% V_c %*% t(L)
-}
-
-fit_GMM_real_with_se <- function(Z,
-                                 po,
-                                 ipcw,
-                                 start,
-                                 center_vec = NULL,
-                                 use_standardization = TRUE,
-                                 beta_limit = 20) {
-  p <- length(start)
-  
-  if (is.null(po) || is.null(ipcw)) {
-    return(list(beta = rep(NA_real_, p), se = rep(NA_real_, p)))
-  }
-  
-  if (is.null(center_vec)) {
-    center_vec <- get_center_generic(Z)
-  }
-  
-  Zc <- make_Z_centered_generic(Z, center_vec)
-  start_c <- raw_beta_to_centered_generic(start, center_vec)
-  
-  build_M <- function(b, scale_use = NULL) {
-    M_po <- moment_PO(b, Zc, po)
-    M_ah <- moment_AHCox(b, Zc, ipcw)
-    M <- cbind(M_po, M_ah)
-    
-    if (!use_standardization) {
-      return(list(M = M, scale = rep(1, ncol(M))))
-    }
-    
-    if (is.null(scale_use)) {
-      standardize_moment(M)
-    } else {
-      standardize_moment(M, scale_use)
-    }
-  }
-  
-  M0 <- build_M(start_c)
-  scale0 <- M0$scale
-  
-  Q_identity <- function(b) {
-    if (length(b) != length(start_c)) return(1e20)
-    if (is_bad_beta(b, limit = beta_limit)) return(1e20)
-    
-    M <- build_M(b, scale0)$M
-    g <- colMeans(M)
-    
-    if (any(!is.finite(g))) return(1e20)
-    
-    sum(g^2)
-  }
-  
-  fit1 <- try(
-    optim(
-      par = start_c,
-      fn = Q_identity,
-      method = "BFGS",
-      control = list(maxit = 1000, reltol = 1e-10)
-    ),
-    silent = TRUE
-  )
-  
-  if (inherits(fit1, "try-error")) {
-    return(list(beta = rep(NA_real_, p), se = rep(NA_real_, p)))
-  }
-  
-  b_c <- as.numeric(fit1$par)
-  names(b_c) <- names(start)
-  
-  if (is_bad_beta(b_c, limit = beta_limit)) {
-    return(list(beta = rep(NA_real_, p), se = rep(NA_real_, p)))
-  }
-  
-  b_raw <- centered_beta_to_raw_generic(b_c, center_vec)
-  
-  if (is_bad_beta(b_raw, limit = beta_limit)) {
-    return(list(beta = rep(NA_real_, p), se = rep(NA_real_, p)))
-  }
-  
-  g_fun <- function(b) colMeans(build_M(b, scale0)$M)
-  D <- try(numerical_jacobian(g_fun, b_c), silent = TRUE)
-  
-  if (inherits(D, "try-error") || any(!is.finite(D))) {
-    return(list(beta = b_raw, se = rep(NA_real_, p)))
-  }
-  
-  M_hat <- build_M(b_c, scale0)$M
-  n <- nrow(M_hat)
-  S_hat <- crossprod(scale(M_hat, center = TRUE, scale = FALSE)) / n
-  
-  bread <- safe_solve(t(D) %*% D, ridge = 1e-8)
-  
-  if (is.null(bread)) {
-    return(list(beta = b_raw, se = rep(NA_real_, p)))
-  }
-  
-  V_c <- bread %*% t(D) %*% S_hat %*% D %*% bread / n
-  V_raw <- centered_var_to_raw_generic(V_c, center_vec)
-  
-  se_raw <- sqrt(diag(V_raw))
-  se_raw[!is.finite(se_raw)] <- NA_real_
-  
-  names(b_raw) <- names(start)
-  names(se_raw) <- names(start)
-  
-  list(beta = b_raw, se = se_raw)
-}
-
-# ============================================================
-# 4. Fit PO, AH, and GMM
-# ============================================================
-
-fit_AH_independent_real <- function(dat, covariates, tau) {
-  fit <- ahreg(
-    time = dat$time,
-    status = dat$status,
-    covariates = covariates,
-    tau = tau,
-    covariates4cens = NULL
-  )
-  
-  beta <- as.numeric(fit$beta)
-  se <- as.numeric(fit$result$SE)
-  
-  list(
-    fit = fit,
-    beta = beta,
-    se = se
-  )
-}
-
-make_independent_ipcw_from_ahfit <- function(ah_fit, dat, tau) {
-  wt <- ah_fit$fit$ipcw_information$ipcw
-  
-  if (is.null(wt) || length(wt) != nrow(dat) || any(!is.finite(wt))) {
-    return(NULL)
-  }
-  
-  list(
-    weight = as.numeric(wt),
-    event_tau = as.numeric(dat$time < tau & dat$status == 1),
-    time_tau = pmin(dat$time, tau)
-  )
-}
-
-make_treatment_group_real <- function(dat) {
-  if (!("trt" %in% names(dat))) {
-    stop("\nCannot construct treatment-group-specific PO because trt is missing.")
-  }
-  
-  group <- as.integer(dat$trt)
-  
-  if (length(unique(group)) < 2) {
-    stop("\nTreatment group has fewer than two levels.")
-  }
-  
-  group
-}
-
-make_censoring_lp_quantile_group_real <- function(dat,
-                                                  selected_covariates,
-                                                  tau,
-                                                  n_groups = 4) {
-  covariates4cens <- as.data.frame(dat[, selected_covariates, drop = FALSE])
-  
-  time_tau <- pmin(dat$time, tau)
-  event_tau <- as.numeric(dat$time <= tau & dat$status == 1)
-  
-  df <- data.frame(
-    time_tau = time_tau,
-    censor_status = 1 - event_tau,
-    covariates4cens
-  )
-  
-  cens_vars <- colnames(covariates4cens)
-  formula_cens <- as.formula(
-    paste0(
-      "Surv(time_tau, censor_status) ~ ",
-      paste(cens_vars, collapse = " + ")
-    )
-  )
-  
-  fit <- try(
-    coxph(formula_cens, data = df),
-    silent = TRUE
-  )
-  
-  if (inherits(fit, "try-error")) {
-    return(NULL)
-  }
-  
-  lp <- try(
-    as.numeric(predict(fit, type = "lp")),
-    silent = TRUE
-  )
-  
-  if (inherits(lp, "try-error")) return(NULL)
-  if (length(lp) != nrow(df)) return(NULL)
-  if (any(!is.finite(lp))) return(NULL)
-  
-  probs <- seq(0, 1, length.out = n_groups + 1)
-  breaks <- unique(as.numeric(quantile(lp, probs = probs, na.rm = TRUE)))
-  
-  if (length(breaks) == n_groups + 1) {
-    group <- cut(
-      lp,
-      breaks = breaks,
-      include.lowest = TRUE,
-      labels = FALSE
-    )
-  } else {
-    lp_rank <- rank(lp, ties.method = "first")
-    rank_breaks <- unique(as.numeric(quantile(lp_rank, probs = probs)))
-    group <- cut(
-      lp_rank,
-      breaks = rank_breaks,
-      include.lowest = TRUE,
-      labels = FALSE
-    )
-  }
-  
-  group <- as.integer(group)
-  
-  if (length(group) != nrow(df)) return(NULL)
-  if (any(is.na(group))) return(NULL)
-  if (length(unique(group)) < 2) return(NULL)
-  
-  group
-}
-
-fit_all_methods_real <- function(dat, selected_covariates, tau) {
+fit_all_methods_real <- function(dat, selected_covariates, tau, primary_only = FALSE) {
   Z <- make_Z(dat, selected_covariates)
-  covariates <- as.matrix(dat[, selected_covariates, drop = FALSE])
-  storage.mode(covariates) <- "numeric"
-  
-  po <- get_PO(
-    X = dat$time,
-    Delta = dat$status,
-    tau = tau
-  )
-  
-  po_gs <- get_PO_group_specific(
-    X = dat$time,
-    Delta = dat$status,
-    tau = tau,
-    group = make_treatment_group_real(dat)
-  )
-  
-  qc_group <- make_censoring_lp_quantile_group_real(
-    dat = dat,
-    selected_covariates = selected_covariates,
-    tau = tau
-  )
-  
-  if (is.null(qc_group)) {
-    po_gs_qc <- NULL
-  } else {
-    po_gs_qc <- get_PO_group_specific(
-      X = dat$time,
-      Delta = dat$status,
-      tau = tau,
-      group = qc_group
-    )
+  p <- ncol(Z)
+  time <- pmin(dat$time, tau)
+  event <- as.integer(dat$status == 1 & dat$time < tau)
+  ah <- attempt(safe_ahreg_call(time, event, Z[, -1, drop = FALSE], tau))
+  start <- if (is.null(ah$error)) ah$beta else rep(0, p)
+  ipcw <- list(weight = as.numeric(ah$fit$ipcw_information$ipcw),
+               event_tau = event, time_tau = time)
+  group <- attempt(make_censoring_lp_quantile_group_real(dat, selected_covariates, tau))
+  qc <- if (is.list(group)) group else attempt(get_PO_group_specific(time, event, tau, group))
+  combine <- function(po) {
+    if (!is.null(po$error)) return(po)
+    if (!is.null(ah$error)) return(ah)
+    attempt(fit_GMM_AHCox_with_se(Z, po, ipcw, start))
   }
-  
-  ah <- fit_AH_independent_real(
-    dat = dat,
-    covariates = covariates,
-    tau = tau
-  )
-  
-  names(ah$beta) <- colnames(Z)
-  names(ah$se) <- colnames(Z)
-  
-  ipcw <- make_independent_ipcw_from_ahfit(
-    ah_fit = ah,
-    dat = dat,
-    tau = tau
-  )
-  
-  if (all(is.finite(ah$beta))) {
-    start <- ah$beta
-  } else {
-    start <- rep(0, ncol(Z))
-    names(start) <- colnames(Z)
+  standalone <- function(po) {
+    if (!is.null(po$error)) return(po)
+    attempt(fit_PO_with_se(Z, po, start))
   }
-  
-  po_fit <- fit_PO_with_se(
-    Z = Z,
-    po = po,
-    start = start
-  )
-  
-  names(po_fit$beta) <- colnames(Z)
-  names(po_fit$se) <- colnames(Z)
-  
-  po_gs_fit <- fit_PO_with_se(
-    Z = Z,
-    po = po_gs,
-    start = start
-  )
-  
-  names(po_gs_fit$beta) <- colnames(Z)
-  names(po_gs_fit$se) <- colnames(Z)
-  
-  po_gs_qc_fit <- fit_PO_with_se(
-    Z = Z,
-    po = po_gs_qc,
-    start = start
-  )
-  
-  names(po_gs_qc_fit$beta) <- colnames(Z)
-  names(po_gs_qc_fit$se) <- colnames(Z)
-  
-  gmm_fit <- fit_GMM_real_with_se(
-    Z = Z,
-    po = po,
-    ipcw = ipcw,
-    start = start,
-    center_vec = get_center_generic(Z)
-  )
-  
-  names(gmm_fit$beta) <- colnames(Z)
-  names(gmm_fit$se) <- colnames(Z)
-  
-  gmm_pogs_fit <- fit_GMM_real_with_se(
-    Z = Z,
-    po = po_gs,
-    ipcw = ipcw,
-    start = start,
-    center_vec = get_center_generic(Z)
-  )
-  
-  names(gmm_pogs_fit$beta) <- colnames(Z)
-  names(gmm_pogs_fit$se) <- colnames(Z)
-  
-  gmm_pogs_qc_fit <- fit_GMM_real_with_se(
-    Z = Z,
-    po = po_gs_qc,
-    ipcw = ipcw,
-    start = start,
-    center_vec = get_center_generic(Z)
-  )
-  
-  names(gmm_pogs_qc_fit$beta) <- colnames(Z)
-  names(gmm_pogs_qc_fit$se) <- colnames(Z)
-  
-  list(
-    Z = Z,
-    covariates = covariates,
-    po = po,
-    po_gs = po_gs,
-    po_gs_qc = po_gs_qc,
-    qc_group = qc_group,
-    ipcw = ipcw,
-    fits = list(
-      "PO-only" = po_fit,
-      "PO-GS" = po_gs_fit,
-      "PO-GS-QC" = po_gs_qc_fit,
-      "AH-only" = list(beta = ah$beta, se = ah$se, fit = ah$fit),
-      "Stacked-GMM-PO-AH" = gmm_fit,
-      "Stacked-GMM-POGS-AH" = gmm_pogs_fit,
-      "Stacked-GMM-POGS-QC-AH" = gmm_pogs_qc_fit
-    )
-  )
+  fits <- list("PO-GS-QC" = standalone(qc), "AH-Ind" = ah, "GMM-POGS-QC" = combine(qc))
+  if (!primary_only) {
+    po <- attempt(get_PO(time, event, tau))
+    gs <- attempt(get_PO_group_specific(time, event, tau, dat$trt))
+    fits <- c(fits, list("PO-only" = standalone(po), "PO-GS" = standalone(gs),
+                         "Stacked GMM" = combine(po), "GMM-POGS" = combine(gs)))
+  }
+  fits <- lapply(fits, function(fit) {
+    if (!is.null(fit$error)) fit$beta <- fit$se <- rep(NA_real_, p)
+    names(fit$beta) <- names(fit$se) <- colnames(Z)
+    fit
+  })
+  list(Z = Z, qc_group = group, fits = fits)
+}
+
+bootstrap_primary <- function(dat, selected_covariates, tau, B, seed) {
+  stopifnot(is.finite(B), B >= 2L, is.finite(seed))
+  set.seed(seed)
+  draws <- vector("list", B)
+  failures <- list()
+  for (i in seq_len(B)) {
+    sample_dat <- dat[sample.int(nrow(dat), replace = TRUE), , drop = FALSE]
+    res <- fit_all_methods_real(sample_dat, selected_covariates, tau, primary_only = TRUE)
+    draws[[i]] <- unlist(lapply(res$fits, function(f) unname(f$beta)), use.names = FALSE)
+    for (m in names(res$fits)) {
+      why <- res$fits[[m]]$error
+      if (!is.null(why)) failures[[length(failures)+1L]] <-
+        data.frame(Draw = i, Method = m, Reason = why)
+    }
+  }
+  mat <- do.call(rbind, draws)
+  list(se = apply(mat, 2, sd, na.rm = TRUE), success = colSums(is.finite(mat)),
+       failures = do.call(rbind, failures))
 }
 
 make_method_regression_table <- function(fit_obj, display_labels, conf_level = 0.95) {
   z <- qnorm(1 - (1 - conf_level) / 2)
-  
+
   out <- data.frame()
-  
+
   for (method_name in names(fit_obj$fits)) {
     beta <- fit_obj$fits[[method_name]]$beta
     se <- fit_obj$fits[[method_name]]$se
-    
-    lower <- beta - z * se
+
     lower <- beta - z * se
     upper <- beta + z * se
     lower_ratio <- exp(as.numeric(lower))
     upper_ratio <- exp(as.numeric(upper))
     pval <- 2 * (1 - pnorm(abs(beta / se)))
-    
+
     tmp <- data.frame(
       Method = method_name,
       Variable = display_labels,
       Beta = as.numeric(beta),
       SE = as.numeric(se),
-      AH_ratio = exp(as.numeric(beta)),
+      Measure = ifelse(seq_along(beta) == 1, "Baseline AH", "AH ratio"),
+      Exp_beta = exp(as.numeric(beta)),
+      Fit_issue = if (is.null(fit_obj$fits[[method_name]]$error)) "" else fit_obj$fits[[method_name]]$error,
       Lower_95 = lower_ratio,
       Upper_95 = upper_ratio,
       CI_95 = paste0(
@@ -786,21 +447,21 @@ make_method_regression_table <- function(fit_obj, display_labels, conf_level = 0
       P_value_print = format_p(pval),
       stringsAsFactors = FALSE
     )
-    
+
     out <- rbind(out, tmp)
   }
-  
+
   out
 }
 
 make_average_subject_AH_table <- function(fit_obj, dat, selected_covariates) {
   Z <- fit_obj$Z
-  
+
   x_doc <- rep(NA_real_, ncol(Z))
   names(x_doc) <- colnames(Z)
-  
+
   x_doc["Intercept"] <- 1
-  
+
   for (v in selected_covariates) {
     if (v == "trt") {
       x_doc[v] <- 0
@@ -808,18 +469,18 @@ make_average_subject_AH_table <- function(fit_obj, dat, selected_covariates) {
       x_doc[v] <- mean(dat[[v]], na.rm = TRUE)
     }
   }
-  
+
   x_atezo <- x_doc
   x_atezo["trt"] <- 1
-  
+
   out <- data.frame()
-  
+
   for (method_name in names(fit_obj$fits)) {
     beta <- fit_obj$fits[[method_name]]$beta
-    
+
     ah_doc <- as.numeric(exp(sum(x_doc * beta)))
     ah_atezo <- as.numeric(exp(sum(x_atezo * beta)))
-    
+
     tmp <- data.frame(
       Method = method_name,
       AH_Docetaxel = ah_doc,
@@ -828,10 +489,10 @@ make_average_subject_AH_table <- function(fit_obj, dat, selected_covariates) {
       AH_ratio_Atezolizumab_vs_Docetaxel = ah_atezo / ah_doc,
       stringsAsFactors = FALSE
     )
-    
+
     out <- rbind(out, tmp)
   }
-  
+
   out
 }
 
@@ -847,9 +508,8 @@ hist_raw <- upper_trim(D$HIST)
 race_raw <- upper_trim(D$race2)
 
 ecog_num <- safe_numeric(D$ECOGGR)
-if (all(is.na(ecog_num))) {
-  ecog_num <- extract_first_number(D$ECOGGR)
-}
+missing_ecog <- is.na(ecog_num)
+ecog_num[missing_ecog] <- extract_first_number(D$ECOGGR[missing_ecog])
 
 dat <- data.frame(
   time = safe_numeric(D$OS),
@@ -859,7 +519,7 @@ dat <- data.frame(
   male = as.numeric(sex_raw %in% c("MALE", "M")),
   squamous = as.numeric(grepl("^SQUAM", hist_raw)),
   ecog1 = as.numeric(ecog_num >= 1),
-  white = as.numeric(grepl("WHITE", race_raw)),
+  white = as.numeric(grepl("^WHITE($|[^A-Z])", race_raw)),
   stringsAsFactors = FALSE
 )
 
@@ -869,6 +529,11 @@ cat("============================================================\n")
 cat("\nMissing values:\n")
 print(colSums(is.na(dat)))
 
+# Preserve missing categorical fields rather than turning them into reference levels.
+dat$male[is.na(sex_raw) | sex_raw == ""] <- NA_real_
+dat$squamous[is.na(hist_raw) | hist_raw == ""] <- NA_real_
+dat$white[is.na(race_raw) | race_raw == ""] <- NA_real_
+dat$trt[is.na(trt_raw) | trt_raw == ""] <- NA_real_
 dat <- dat[complete.cases(dat), ]
 
 cat("\n============================================================\n")
@@ -916,6 +581,8 @@ selected_covariates <- select_estimable_covariates(
   force_keep = "trt"
 )
 
+if (!identical(selected_covariates, candidate_covariates))
+  stop("The prespecified model is not estimable. Check coding before proceeding.")
 display_labels <- make_display_labels(selected_covariates)
 
 cat("\n============================================================\n")
@@ -970,7 +637,7 @@ cat("Treatment-only PH test\n")
 cat("============================================================\n")
 print(ph_check_table)
 
-censor_check <- check_censoring_association(dat, selected_covariates)
+censor_check <- check_censoring_association(dat, selected_covariates, tau)
 censoring_check_table <- round_numeric_cols(censor_check$table, 4)
 
 cat("\n============================================================\n")
@@ -983,7 +650,7 @@ print(censoring_check_table)
 # ============================================================
 
 cat("\n============================================================\n")
-cat("Fitting PO-only / PO-GS / PO-GS-QC / AH-only / stacked GMM methods\n")
+cat("Fitting PO-only / PO-GS / PO-GS-QC / AH-Ind / stacked GMM methods\n")
 cat("============================================================\n")
 
 fit_methods <- fit_all_methods_real(
@@ -997,6 +664,57 @@ method_table <- make_method_regression_table(
   display_labels = display_labels,
   conf_level = conf_level
 )
+
+primary <- c("PO-GS-QC", "AH-Ind", "GMM-POGS-QC")
+for (m in primary) {
+  f <- fit_methods$fits[[m]]
+  if (!is.null(f$error)) stop(m, ": ", f$error)
+  if (any(!is.finite(f$se) | f$se <= 0)) stop(m, ": invalid standard error")
+}
+B <- as.integer(Sys.getenv("POPLAR_BOOT_B", "1000"))
+boot_seed <- as.integer(Sys.getenv("POPLAR_BOOT_SEED", "20261126"))
+boot <- bootstrap_primary(dat, selected_covariates, tau, B, boot_seed)
+report <- method_table[method_table$Method %in% primary, ]
+stopifnot(identical(report$Method, rep(primary, each = ncol(fit_methods$Z))))
+report$Bootstrap_SE_beta <- boot$se
+report$Bootstrap_success <- boot$success
+report$Bootstrap_B <- B
+report$Bootstrap_seed <- boot_seed
+report$Analytic_SE_type <- ifelse(report$Method == "AH-Ind", "KM-adjusted", "working sandwich")
+write.csv(report, "poplar_manuscript.csv", row.names = FALSE)
+# Use the analytic interval throughout; bootstrap SEs are a separate check on the log scale.
+rows <- vapply(seq_len(nrow(report)), function(i) {
+  r <- report[i, ]
+  variable <- gsub(">=", "$\\geq$ ", r$Variable, fixed = TRUE)
+  name <- if (i == 1 || report$Method[i-1] != r$Method) r$Method else ""
+  paste0(paste(name, variable, sprintf("%.4f", r$Exp_beta), r$CI_95,
+               sprintf("%.4f", r$CI_length), paste0("$", r$P_value_print, "$"),
+               sprintf("%.4f", r$SE), sprintf("%.4f", r$Bootstrap_SE_beta),
+               r$Bootstrap_success, sep = " & "), " \\\\")
+}, character(1))
+writeLines(c("\\begin{table}[htbp]\\centering",
+  paste0("\\caption{POPLAR overall survival at 20 months. The intercept is a baseline AH ",
+    "per month; other estimates are AH ratios. Analytic 95\\% intervals and lengths are ",
+    "on the exponentiated scale. SEs are on the coefficient scale. ",
+    "Bootstrap successes out of ", B, " resamples.}"),
+  "\\label{tab:poplar}",
+  "\\resizebox{\\linewidth}{!}{\\begin{tabular}{llrrrrrrr}\\toprule",
+  "Method & Term & $\\exp(\\hat\\beta)$ & 95\\% CI & Length & $P$ & Analytic SE & Bootstrap SE & Success \\\\",
+  "\\midrule", rows, "\\bottomrule\\end{tabular}}\\end{table}"), "poplar_manuscript.tex")
+if (is.null(boot$failures)) boot$failures <- data.frame(Draw=integer(), Method=character(), Reason=character())
+write.csv(boot$failures, "bootstrap_failures.csv", row.names = FALSE)
+if (any(boot$success < B)) warning("Review failed bootstrap fits before interpreting SEs")
+desc <- function(index, label) {
+  z <- dat[index, ]
+  data.frame(Stratum = label, N = nrow(z), Death_before_tau = sum(z$time < tau & z$status == 1),
+             Censored_before_tau = sum(censor_event(z$time, z$status, tau)),
+             At_risk_at_tau = sum(z$time >= tau), Death_exact_tau = sum(z$time == tau & z$status == 1))
+}
+grp <- fit_methods$qc_group
+descriptives <- rbind(desc(rep(TRUE, nrow(dat)), "All"),
+   do.call(rbind, lapply(sort(unique(grp)), function(g) desc(grp == g, paste0("QC",g)))))
+write.csv(descriptives, "poplar_descriptives.csv", row.names = FALSE)
+capture.output(sessionInfo(), file = "sessionInfo.txt")
 
 method_table_rounded <- round_numeric_cols(method_table, 4)
 
@@ -1073,39 +791,4 @@ write.csv(
   row.names = FALSE
 )
 
-saveRDS(
-  list(
-    n = nrow(dat),
-    tau = tau,
-    selected_covariates = selected_covariates,
-    display_labels = display_labels,
-    km_fit = km_fit,
-    risk_set_table = risk_set_table,
-    cox_ref = cox_ref,
-    ph_check = ph_check,
-    censor_check = censor_check,
-    fit_methods = fit_methods,
-    method_table = method_table,
-    treatment_effect_table = treatment_effect_table,
-    average_AH_table = average_AH_table
-  ),
-  paste0(output_prefix, "_fit_object_", run_id, ".rds")
-)
-
-cat("\n============================================================\n")
-cat("Saved files\n")
-cat("============================================================\n")
-cat("  ", km_file, "\n", sep = "")
-cat("  ", paste0(output_prefix, "_risk_set_", run_id, ".csv\n"), sep = "")
-cat("  ", paste0(output_prefix, "_cox_reference_", run_id, ".csv\n"), sep = "")
-cat("  ", paste0(output_prefix, "_ph_check_", run_id, ".csv\n"), sep = "")
-cat("  ", paste0(output_prefix, "_censoring_check_", run_id, ".csv\n"), sep = "")
-cat("  ", paste0(output_prefix, "_full_method_table_", run_id, ".csv\n"), sep = "")
-cat("  ", paste0(output_prefix, "_treatment_effect_table_", run_id, ".csv\n"), sep = "")
-cat("  ", paste0(output_prefix, "_average_AH_table_", run_id, ".csv\n"), sep = "")
-cat("  ", paste0(output_prefix, "_fit_object_", run_id, ".rds\n"), sep = "")
-
-cat("\nFiles saved in:\n")
-print(getwd())
-
-cat("\nDone.\n")
+message("Local aggregate outputs saved to ", getwd())

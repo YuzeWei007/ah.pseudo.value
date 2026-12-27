@@ -1,7 +1,7 @@
 # Tests for censoring weights and the PO / AH-Cox / GMM estimators.
 
 # With no censoring, pseudo-observations for F(tau) and RMST(tau) are
-# exactly I(T <= tau) and min(T, tau), and IPCW weights are all 1.
+# exactly I(T < tau) and min(T, tau), and IPCW weights are all 1.
 oracle_po <- function(dat) {
   list(F = as.numeric(dat$X < tau & dat$Delta == 1), R = pmin(dat$X, tau))
 }
@@ -63,11 +63,11 @@ test_that("ahreg recovers the truth without censoring (KM weights)", {
   expect_close_to_truth(as.numeric(fit$beta), fit$result$SE)
 })
 
-test_that("ahreg rejects strata together with censoring covariates", {
+test_that("safe_ahreg_call rejects strata together with censoring covariates", {
   set.seed(22)
   dat <- gen_data_uno(50, beta_true, tau, pbc_pool)
   expect_error(
-    ahreg(dat$X, dat$Delta, make_ah_covariates(dat), tau = tau,
+    safe_ahreg_call(dat$X, dat$Delta, make_ah_covariates(dat), tau = tau,
           strata = rep(1, 50), covariates4cens = make_cens_covariates(dat)),
     "Cannot specify both"
   )
@@ -84,30 +84,27 @@ test_that("fit_AHCox_uno_with_ipcw handles covariate-dependent censoring", {
   expect_equal(out$ipcw$time_tau, pmin(dat$X, tau))
 })
 
-test_that("safe_ahreg_call returns NULL instead of erroring", {
-  expect_null(safe_ahreg_call(c(1, 2), c(1, 1), matrix(NA_real_, 2, 3), tau = 7))
+test_that("AH input failures retain the reason", {
+  expect_match(attempt(safe_ahreg_call(c(1, 2), c(1, 1), matrix(NA_real_, 2, 3), tau = 7))$error,
+               "finite covariates")
 })
 
 test_that("fit_GMM_AHCox_with_se recovers the truth with oracle moments", {
   set.seed(24)
   dat <- gen_data_uno(1000, beta_true, tau, pbc_pool, shape = 2, censoring = "none")
   out <- fit_GMM_AHCox_with_se(
-    dat$Z, oracle_po(dat), oracle_ipcw(dat), beta_true,
-    center_vec = get_center_from_pbc_pool(pbc_pool)
+    dat$Z, oracle_po(dat), oracle_ipcw(dat), fit_AHCox_uno_with_ipcw(dat, tau)$beta
   )
   expect_close_to_truth(out$beta, out$se)
 })
 
-test_that("fit_GMM_AHCox_with_se returns NA when an input is missing", {
+test_that("GMM reports the missing input", {
   Z <- cbind(1, matrix(0, 5, 3))
-  out <- fit_GMM_AHCox_with_se(Z, NULL, list(), beta_true)
-  expect_equal(out$beta, rep(NA_real_, 4))
-  expect_equal(out$se, rep(NA_real_, 4))
+  expect_error(fit_GMM_AHCox_with_se(Z, NULL, list(), beta_true), "Missing PO or AH")
 })
 
-test_that("fit_PO_with_se returns NA when PO is missing", {
-  out <- fit_PO_with_se(matrix(1, 3, 4), NULL, beta_true)
-  expect_equal(out, list(beta = rep(NA_real_, 4), se = rep(NA_real_, 4)))
+test_that("PO reports missing pseudo-values", {
+  expect_error(fit_PO_with_se(matrix(1, 3, 4), NULL, beta_true), "Missing PO")
 })
 
 test_that("fit_PO_with_se recovers the truth with oracle PO", {
@@ -138,22 +135,30 @@ test_that("get_PO_group_specific returns finite PO of the right length", {
   expect_error(get_PO_group_specific(dat$X, dat$Delta, tau, 1:3), "same length")
 })
 
-test_that("one_run and run_sim fill every active estimator slot", {
+test_that("run_sim fills every active method and omits disabled fits", {
   skip_if_not(has_sim_packages(), "pseudo, rootSolve and eventglm required")
   set.seed(28)
-  sim <- run_sim(
-    nsim = 2, n = 300, beta = beta_true, tau = tau, pbc_pool = pbc_pool,
-    censoring = "independent",
-    run_PO_group_specific = TRUE,
-    run_GMM_PO_GS = TRUE,
-    run_PO_group_specific_quantileCensoring = TRUE,
-    run_GMM_PO_GS_quantileCensoring = TRUE
-  )
-  expect_equal(names(sim$res$beta), result_slots)
-  active <- setdiff(result_slots, "PO_covariate_dependent")
+  active <- setdiff(estimator_names, "PO_covariate_dependent")
+  sim <- run_sim(nsim = 2, n = 300, beta = beta_true, tau = tau, pbc_pool = pbc_pool,
+                 shape = 1, censoring = "independent", methods = active,
+                 po_cd_ipcw_method = "binder")
+  expect_equal(names(sim$beta), active)
   for (slot in active) {
-    expect_true(all(is.finite(sim$res$beta[[slot]])), info = slot)
-    expect_true(all(is.finite(sim$res$se[[slot]])), info = slot)
+    expect_true(all(is.finite(sim$beta[[slot]])), info = slot)
+    expect_true(all(is.finite(sim$se[[slot]])), info = slot)
   }
-  expect_true(all(is.na(sim$res$beta$PO_covariate_dependent)))
+  expect_false("PO_covariate_dependent" %in% names(sim$beta))
+})
+
+test_that("a failed stratum leaves unrelated fits available", {
+  skip_if_not(has_sim_packages())
+  set.seed(17)
+  x <- gen_data_uno(300, beta_true, tau, pbc_pool, censoring = "independent")
+  x$gs_group <- x$Delta
+  a <- estimate_methods(x, tau, c("PO-only", "PO_group_specific",
+                                 "Stacked-GMM-POGS-AH-Cox", "AH-Cox-only"), "binder")
+  expect_match(a[["PO_group_specific"]]$error, "No observed event")
+  expect_match(a[["Stacked-GMM-POGS-AH-Cox"]]$error, "No observed event")
+  expect_true(all(is.finite(a[["PO-only"]]$beta)))
+  expect_true(all(is.finite(a[["AH-Cox-only"]]$beta)))
 })

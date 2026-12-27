@@ -29,21 +29,24 @@ test_that("main.R -> make_table2.R / make_table3.R runs end to end", {
   expect_true(file.exists(summary_file))
 
   s <- read.csv(summary_file, stringsAsFactors = FALSE)
-  expect_equal(nrow(s), 8 * 8 * 4)
+  expect_equal(nrow(s), 8 * 7 * 4)
   expect_true(all(s$nsim == nsim))
-  expect_setequal(unique(s$Estimator), estimator_names)
+  expect_setequal(unique(s$Estimator), setdiff(estimator_names, "PO_covariate_dependent"))
+  expect_true(all(s$N_est >= s$N_se & s$N_se == s$Success & s$Success >= 1))
+  expect_equal(length(unique(s$Seed)), 8)
+  expect_true(file.exists(file.path(results_dir, "failures.csv")))
+  cc <- read.csv(file.path(results_dir, "censoring_check.csv"))
+  expect_equal(cc$observed_random_censor_rate[cc$ID %in% c("1a", "2a")], c(0, 0))
+  expect_true(all(cc$total_censor_rate > 0 & cc$total_censor_rate < 1))
 
-  # Inactive estimator is all-NA; every active one fit at least once.
-  inactive <- s$Estimator == "PO_covariate_dependent"
-  expect_true(all(s$Success[inactive] == 0))
-  expect_true(all(s$Success[!inactive] >= 1))
-
-  # Censoring summaries are sane.
-  times <- list.files(results_dir, pattern = "_censoring_check_.*\\.csv$", full.names = TRUE)
-  expect_length(times, 1)
-  cc <- read.csv(times)
-  expect_equal(cc$Mean_observed_random_censor_rate[cc$Censoring == "none"], c(0, 0))
-  expect_true(all(cc$Mean_total_censor_rate > 0 & cc$Mean_total_censor_rate < 1))
+  # Standalone re-execution must use the same stream as the complete grid.
+  one <- file.path(tmp, "solo")
+  single <- run_rscript(file.path(project_dir, "sim-reprod", "main.R"), "2d",
+    env = c(paste0("AH_GMM_NSIM=", nsim), "AH_GMM_SEED=2026",
+            paste0("AH_GMM_OUTPUT_DIR=", shQuote(one))))
+  expect_equal(single$status, 0L, info = paste(single$output, collapse = "\n"))
+  expect_identical(readRDS(file.path(one, "raw_2d.rds")),
+                   readRDS(file.path(results_dir, "raw_2d.rds")))
 
   for (script in c("make_table2.R", "make_table3.R")) {
     out_tex <- file.path(tmp, sub("make_", "", sub("\\.R$", ".tex", script)))
