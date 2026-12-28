@@ -49,7 +49,7 @@ test_that("gen_data_uno returns consistent structure for every censoring type", 
     expect_equal(dat$X, pmin(dat$T, dat$C, tau))
     expect_equal(
       dat$Delta,
-      as.numeric(dat$T <= dat$C & dat$T <= tau)
+      as.numeric(dat$T <= dat$C & dat$T < tau)
     )
     expect_equal(dat$gs_group, as.integer(dat$covariates$bili > 1.35))
     expect_equal(dat$total_censor_rate, mean(dat$Delta == 0))
@@ -91,7 +91,7 @@ test_that("make_ah_covariates and make_cens_covariates pick the right columns", 
 test_that("make_censoring_lp_quantile_group makes balanced quartile groups", {
   set.seed(13)
   dat <- gen_data_uno(400, beta_true, tau, pbc_pool, censoring = "covariate_dependent")
-  g <- make_censoring_lp_quantile_group(dat, n_groups = 4)
+  g <- make_censoring_lp_quantile_group(dat, tau, n_groups = 4)
   expect_length(g, 400)
   expect_setequal(unique(g), 1:4)
   expect_true(all(abs(table(g) - 100) <= 2))

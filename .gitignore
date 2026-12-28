@@ -10,3 +10,7 @@
 # POPLAR patient-level data must not be committed
 /data/
 *.xlsx
+*.xls
+poplar_*
+bootstrap_failures.csv
+/AH_private_results/

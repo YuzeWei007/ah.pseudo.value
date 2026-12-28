@@ -10,7 +10,7 @@ command_args <- commandArgs(trailingOnly = FALSE)
 file_arg <- grep("^--file=", command_args, value = TRUE)
 
 if (length(file_arg) > 0) {
-  script_file <- normalizePath(sub("^--file=", "", file_arg[1]))
+  script_file <- normalizePath(gsub("~+~", " ", sub("^--file=", "", file_arg[1]), fixed = TRUE))
 } else {
   script_file <- tryCatch(
     normalizePath(sys.frame(1)$ofile),
@@ -95,7 +95,7 @@ build_table <- function(dat) {
     "Censoring",
     "Estimator",
     "Parameter",
-    "nsim",
+    "nsim", "N_est", "N_se",
     "True",
     "Rel_Bias",
     "Empirical_SD",
@@ -125,7 +125,8 @@ build_table <- function(dat) {
     interaction(observed_keys, drop = TRUE, lex.order = TRUE)
   )
 
-  if (nrow(dat) != nrow(expected_keys) || any(key_counts != 1)) {
+  if (nrow(dat) != nrow(expected_keys) || any(key_counts != 1) ||
+      nrow(merge(expected_keys, observed_keys)) != nrow(expected_keys)) {
     stop(
       "Model 2 does not contain exactly one row for every ",
       "censoring-method-parameter combination."
@@ -149,6 +150,17 @@ build_table <- function(dat) {
   }
   nsim_value <- as.integer(nsim_values)
 
+  if (any(dat$N_est > nsim_value | dat$N_se > dat$N_est | dat$N_se < 1))
+    stop("Invalid success counts")
+  counts <- vapply(seq_len(nrow(censoring_spec)), function(i) {
+    rows <- dat[dat$Censoring == censoring_spec$Censoring[i], ]
+    cells <- vapply(method_spec$Estimator, function(m) {
+      a <- rows[rows$Estimator == m, ]
+      show_n <- function(x) paste(unique(range(x)), collapse = "--")
+      paste0("\\multicolumn{4}{c}{", show_n(a$N_est), "/", show_n(a$N_se), "}")
+    }, character(1))
+    paste0(paste(c(censoring_spec$Label[i], "", "", cells), collapse = " & "), " \\\\")
+  }, character(1))
   method_header <- paste(
     vapply(
       method_spec$Label,
@@ -187,7 +199,7 @@ build_table <- function(dat) {
     ),
     paste0(
       "\\textbf{Censoring} & \\textbf{Parameter} & \\textbf{True} & ",
-      paste(rep("RB & ESD & MSE & CP", 7), collapse = " & "),
+      paste(rep("RB & ESD & ASE & CP", 7), collapse = " & "),
       " \\\\"
     ),
     "\\midrule"
@@ -239,6 +251,9 @@ build_table <- function(dat) {
 
   c(
     lines,
+    "\\midrule",
+    "\\multicolumn{31}{l}{Successful point estimates / usable SEs and intervals (range across coefficients if different)} \\\\",
+    counts,
     "\\bottomrule",
     "\\end{tabular}",
     "}",
@@ -263,5 +278,9 @@ table_lines <- build_table(simulation_summary)
 
 dir.create(dirname(output_file), recursive = TRUE, showWarnings = FALSE)
 writeLines(table_lines, output_file, useBytes = TRUE)
+count_file <- paste0(tools::file_path_sans_ext(output_file), "_counts.csv")
+write.csv(subset(simulation_summary, Model == "Model 2" & Estimator %in% method_spec$Estimator,
+                 select = c(Censoring, Estimator, Parameter, nsim, N_est, N_se)),
+          count_file, row.names = FALSE)
 
 cat("Table 3 written to:\n", normalizePath(output_file), "\n", sep = "")

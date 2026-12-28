@@ -25,6 +25,9 @@ check_table <- function(tex, model, label, nsim) {
   data_rows <- grep("^(\\(|& |)[^\\\\%].* \\\\\\\\$", tex, value = TRUE)
   data_rows <- data_rows[grepl("(Intercept|Age|LogBili|Albumin) &", data_rows)]
   expect_length(data_rows, 16)
+  expect_true(any(grepl("RB & ESD & ASE & CP", tex, fixed = TRUE)))
+  expect_true(any(grepl("Successful point estimates", tex, fixed = TRUE)))
+  expect_equal(sum(grepl(paste0("{", nsim, "/", nsim, "}"), tex, fixed = TRUE)), 4)
   n_fields <- vapply(strsplit(sub(" \\\\\\\\$", "", data_rows), " & "), length, 1L)
   expect_true(all(n_fields == 3 + 7 * 4))
   expect_false(any(grepl("NA", data_rows)))

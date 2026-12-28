@@ -33,9 +33,9 @@ test_that("summ_one marks an estimator with no valid fits", {
   expect_equal(out$True, 1)
 })
 
-test_that("summ_all stacks all 8 estimator slots", {
+test_that("summ_all handles explicitly supplied inactive estimator slots", {
   set.seed(30)
-  out <- summ_all(fake_run_sim(10), setting_row)
+  out <- summ_all(fake_run_sim(10), setting_row, beta_true, z_crit)
   expect_equal(nrow(out), 8 * 4)
   expect_equal(unique(out$Estimator), estimator_names)
   expect_true(all(out$Success[out$Estimator == "PO_covariate_dependent"] == 0))
@@ -89,4 +89,14 @@ test_that("make_comparison_table and make_target_check_table add indicators", {
       chk$`SD_Stacked-GMM-AH-Cox` < chk$`SD_AH-Cox-only`
   )
   expect_true(all(chk$Bias_range_abs >= 0))
+})
+
+test_that("an SE failure preserves the coefficient in bias and ESD", {
+  s <- summ_one(matrix(1:3), matrix(c(NA_real_, 0, .3)), c(a = 2), "test", setting_row, 1.96)
+  expect_equal(s$N_est, 3)
+  expect_equal(s$N_se, 1)
+  expect_equal(s$Estimate, 2)
+  expect_equal(s$Empirical_SD, 1)
+  expect_equal(s$Mean_SE, .3)
+  expect_equal(s$Coverage, 0)
 })
