@@ -29,6 +29,7 @@ find_project_dir <- function() {
 project_dir <- find_project_dir()
 # Load the project functions in the test environment.
 source(file.path(project_dir, "R", "utility.R"), local = TRUE)
+source(file.path(project_dir, "R", "variance_correction.R"), local = TRUE)
 
 # Shared fixtures for simulation and reporting tests.
 beta_true <- c(
@@ -125,4 +126,11 @@ has_sim_packages <- function() {
     logical(1),
     quietly = TRUE
   ))
+}
+
+# Delete-one pseudo-value of a whole statistic.
+jackknife_values <- function(stat, n) {
+  full <- stat(seq_len(n))
+  t(vapply(seq_len(n), function(j) n * full - (n - 1) * stat(seq_len(n)[-j]),
+           numeric(length(full))))
 }

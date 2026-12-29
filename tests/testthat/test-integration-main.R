@@ -1,10 +1,10 @@
 # End-to-end smoke test: sim-reprod/main.R with a tiny number of
-# replications, followed by both table scripts on its output.
+# replications and resamples, followed by both table scripts on its output.
 #
 # Needs pseudo, rootSolve and eventglm. Takes a few minutes; set
 # AH_GMM_SKIP_INTEGRATION=true to skip it.
 
-test_that("main.R -> make_table2.R / make_table3.R runs end to end", {
+test_that("main.R and both table scripts run end to end", {
   skip_if_not(has_sim_packages(), "pseudo, rootSolve and eventglm required")
   skip_if(
     identical(tolower(Sys.getenv("AH_GMM_SKIP_INTEGRATION")), "true"),
@@ -19,7 +19,7 @@ test_that("main.R -> make_table2.R / make_table3.R runs end to end", {
     file.path(project_dir, "sim-reprod", "main.R"),
     env = c(
       paste0("AH_GMM_NSIM=", nsim),
-      "AH_GMM_SEED=2026",
+      "AH_GMM_SEED=2026", "AH_GMM_BOOT_B=5",
       paste0("AH_GMM_OUTPUT_DIR=", shQuote(results_dir))
     )
   )
@@ -42,22 +42,27 @@ test_that("main.R -> make_table2.R / make_table3.R runs end to end", {
   # Standalone re-execution must use the same stream as the complete grid.
   one <- file.path(tmp, "solo")
   single <- run_rscript(file.path(project_dir, "sim-reprod", "main.R"), "2d",
-    env = c(paste0("AH_GMM_NSIM=", nsim), "AH_GMM_SEED=2026",
+    env = c(paste0("AH_GMM_NSIM=", nsim), "AH_GMM_SEED=2026", "AH_GMM_BOOT_B=5",
+            if (.Platform$OS.type == "unix") "AH_GMM_CORES=2",
             paste0("AH_GMM_OUTPUT_DIR=", shQuote(one))))
   expect_equal(single$status, 0L, info = paste(single$output, collapse = "\n"))
   expect_identical(readRDS(file.path(one, "raw_2d.rds")),
                    readRDS(file.path(results_dir, "raw_2d.rds")))
 
-  for (script in c("make_table2.R", "make_table3.R")) {
-    out_tex <- file.path(tmp, sub("make_", "", sub("\\.R$", ".tex", script)))
-    tr <- run_rscript(
-      file.path(project_dir, "sim-reprod", script),
-      c(summary_file, out_tex)
-    )
+  # The supplementary part has its own seeds, so it is also independent of the grid
+  # and of the number of parallel workers.
+  expect_identical(readRDS(file.path(one, "bootstrap_2d.rds")),
+                   readRDS(file.path(results_dir, "bootstrap_2d.rds")))
+  b <- read.csv(file.path(results_dir, "bootstrap_summary.csv"))
+  expect_equal(nrow(b), 8 * 7 * 4)
+  expect_true(all(b$N_datasets == nsim & b$B == 5))
+
+  tables_dir <- file.path(tmp, "tables")
+  for (script in c("make_sim_tables_main.R", "make_sim_tables_supp.R")) {
+    tr <- run_rscript(file.path(project_dir, "sim-reprod", script), c(results_dir, tables_dir))
     expect_equal(tr$status, 0L, info = paste(tr$output, collapse = "\n"))
-    tex <- readLines(out_tex)
-    expect_true(any(grepl(paste0("$B = ", nsim, "$"), tex, fixed = TRUE)))
   }
+  expect_setequal(list.files(tables_dir), paste0(c("table1", "table2", "supp_table1", "supp_table2"), ".tex"))
 
   # Same seed reproduces the same summary.
   if (identical(tolower(Sys.getenv("AH_GMM_TEST_REPRODUCE")), "true")) {
@@ -66,7 +71,7 @@ test_that("main.R -> make_table2.R / make_table3.R runs end to end", {
       file.path(project_dir, "sim-reprod", "main.R"),
       env = c(
         paste0("AH_GMM_NSIM=", nsim),
-        "AH_GMM_SEED=2026",
+        "AH_GMM_SEED=2026", "AH_GMM_BOOT_B=5",
         paste0("AH_GMM_OUTPUT_DIR=", shQuote(results_dir2))
       )
     )

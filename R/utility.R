@@ -748,12 +748,37 @@ attempt <- function(expr) {
   tryCatch(expr, error = function(e) list(error = conditionMessage(e)))
 }
 
-estimate_methods <- function(dat, tau, methods, po_cd_ipcw_method) {
+# correct_se = TRUE (needs R/variance_correction.R) adds to every fit, after it is
+# complete: se_working, se_adjusted, se_type and, if the adjusted SE could not be
+# computed, se_adjusted_reason. Estimates and `se` are the same either way, and no
+# random numbers are drawn. An adjusted SE is never replaced by a working one.
+# attr(, "checks") then holds the support and overflow checks of run_checks().
+estimate_methods <- function(dat, tau, methods, po_cd_ipcw_method, correct_se = FALSE) {
   ah <- attempt(fit_AHCox_uno_with_ipcw(dat, tau))
   start <- if (is.null(ah$error)) ah$beta else rep(0, ncol(dat$Z))
   names(start) <- colnames(dat$Z)
   out <- list("AH-Cox-only" = list(beta = ah$beta, se = ah$se, error = ah$error))
-  add_pair <- function(label, gmm, input) {
+  W <- if (any(censor_event(dat$X, dat$Delta, tau) == 1L)) make_cens_covariates(dat)
+  # The same QC groups serve the pseudo-values, both SEs and the support check.
+  qc_group <- if (any(grepl("quantileCensoring", methods)))
+    attempt(make_censoring_lp_quantile_group(dat, tau))
+  if (correct_se && is.null(ah$error)) {
+    w <- attempt(list(se = AH_working_se(ah$beta, dat$Z, ah$ipcw)))
+    out[["AH-Cox-only"]] <- c(out[["AH-Cox-only"]],
+      list(se_working = w$se, se_reason = w$error, se_adjusted = ah$se, se_type = "corrected"))
+  }
+  adjust <- function(label, gmm, po, strata, strata_estimated) {
+    usable <- function(m) if (length(m) && !is.null(out[[m]]) && is.null(out[[m]]$error)) out[[m]]$beta
+    v <- corrected_se(dat$Z, dat$X, dat$Delta, tau, po, ah, ah$ipcw, usable(label), usable(gmm),
+                      W, strata, strata_estimated)
+    for (k in c("PO", "GMM")) {
+      m <- if (k == "PO") label else gmm
+      if (is.null(usable(m))) next
+      out[[m]] <<- c(out[[m]], list(se_working = out[[m]]$se, se_adjusted = v[[k]],
+        se_type = v$type, se_adjusted_reason = v[[paste0(k, "_error")]]))
+    }
+  }
+  add_pair <- function(label, gmm, input, strata = NULL, strata_estimated = FALSE, defined = TRUE) {
     if (!any(c(label, gmm) %in% methods)) return(NULL)
     po <- attempt(input)
     if (label %in% methods) {
@@ -765,58 +790,105 @@ estimate_methods <- function(dat, tau, methods, po_cd_ipcw_method) {
         if (!is.null(po$error)) po else
           attempt(fit_GMM_AHCox_with_se(dat$Z, po, ah$ipcw, start))
     }
+    if (correct_se && defined && is.null(po$error)) adjust(label, gmm, po, strata, strata_estimated)
+    if (correct_se && !defined && !is.null(out[[label]]) && is.null(out[[label]]$error))
+      out[[label]] <<- c(out[[label]], list(se_working = out[[label]]$se,
+        se_adjusted_reason = "Adjusted SE not defined for this method"))
   }
   add_pair("PO-only", "Stacked-GMM-AH-Cox", get_PO(dat$X, dat$Delta, tau))
   add_pair("PO_group_specific", "Stacked-GMM-POGS-AH-Cox",
-           get_PO_group_specific(dat$X, dat$Delta, tau, dat$gs_group))
-  add_pair("PO_group_specific_quantileCensoring", "Stacked-GMM-POGS-quantileCensoring-AH-Cox", {
-    group <- make_censoring_lp_quantile_group(dat, tau)
-    get_PO_group_specific(dat$X, dat$Delta, tau, group)
-  })
+           get_PO_group_specific(dat$X, dat$Delta, tau, dat$gs_group), dat$gs_group)
+  add_pair("PO_group_specific_quantileCensoring", "Stacked-GMM-POGS-quantileCensoring-AH-Cox",
+           if (is.list(qc_group)) stop(qc_group$error) else
+             get_PO_group_specific(dat$X, dat$Delta, tau, qc_group), qc_group,
+           strata_estimated = TRUE)
   add_pair("PO_covariate_dependent", NULL,
            get_PO_covariate_dependent(dat$X, dat$Delta, tau, make_cens_covariates(dat),
-                                      po_cd_ipcw_method))
-  out[methods]
+                                      po_cd_ipcw_method), defined = FALSE)
+  fits <- out[methods]
+  if (correct_se) attr(fits, "checks") <- run_checks(dat, tau, fits, ah$ipcw, qc_group)
+  fits
 }
 
-run_sim <- function(nsim, n, beta, tau, pbc_pool, shape, censoring, methods, po_cd_ipcw_method) {
-  pool_Z <- cbind(1, pbc_pool$cov_raw)
-  pool_eta <- as.numeric(exp(pmin(pool_Z %*% beta, 20)))
-  pbc_pool$scale_T <- vapply(pool_eta, solve_weibull_scale, numeric(1), shape = shape, tau = tau)
+# run_checks()
+# Support and overflow checks for one data set. They only describe the fit.
+#   n_risk_tau, n_risk_tau_GS, n_risk_tau_QC : subjects still at risk at tau,
+#     overall and in the smallest stratum of each stratified construction;
+#   max_ipcw : largest censoring weight, i.e. 1 / (smallest censoring survival used);
+#   max_lp   : largest fitted linear predictor over methods. exp() is capped at 20.
+check_names <- c("n_risk_tau", "n_risk_tau_GS", "n_risk_tau_QC", "max_ipcw", "max_lp")
+run_checks <- function(dat, tau, fits, ipcw, qc_group) {
+  at_tau <- dat$X >= tau
+  smallest <- function(g) if (is.null(g) || is.list(g)) NA_real_ else min(tapply(at_tau, g, sum))
+  lp <- unlist(lapply(fits, function(f) if (is.null(f$error)) max(dat$Z %*% f$beta)))
+  c(n_risk_tau = sum(at_tau), n_risk_tau_GS = smallest(dat$gs_group),
+    n_risk_tau_QC = smallest(qc_group),
+    max_ipcw = if (is.null(ipcw)) NA_real_ else max(ipcw$weight),
+    max_lp = if (length(lp)) max(lp) else NA_real_)
+}
+
+# One Weibull scale per covariate row, so that the true average hazard follows beta.
+add_weibull_scales <- function(pbc_pool, beta, shape, tau) {
+  eta <- as.numeric(exp(pmin(cbind(1, pbc_pool$cov_raw) %*% beta, 20)))
+  pbc_pool$scale_T <- vapply(eta, solve_weibull_scale, numeric(1), shape = shape, tau = tau)
+  pbc_pool
+}
+
+# With correct_se = TRUE, `se` holds the adjusted SE that the tables report, and
+# se_working, se_type, status and checks are returned as well. A failed adjusted
+# SE is logged with stage "SE" and left missing; "working SE" is a separate stage.
+run_sim <- function(nsim, n, beta, tau, pbc_pool, shape, censoring, methods, po_cd_ipcw_method,
+                    correct_se = FALSE) {
+  pbc_pool <- add_weibull_scales(pbc_pool, beta, shape, tau)
   empty <- matrix(NA_real_, nsim, length(beta), dimnames = list(NULL, names(beta)))
   estimates <- errors <- setNames(rep(list(empty), length(methods)), methods)
   rates <- matrix(NA_real_, nsim, 3, dimnames = list(NULL, c("observed_random_censor_rate",
                     "potential_censor_rate_at_tau", "total_censor_rate")))
   failures <- list()
+  log_failure <- function(i, m, stage, affected, reason)
+    failures[[length(failures) + 1L]] <<- data.frame(Replicate = i, Estimator = m,
+      Stage = stage, Parameters = paste(affected, collapse = ";"), Reason = reason)
+  working <- estimates
+  se_type <- status <- matrix(NA_character_, nsim, length(methods), dimnames = list(NULL, methods))
+  checks <- if (correct_se) matrix(NA_real_, nsim, length(check_names),
+                                   dimnames = list(NULL, check_names))
+  clean_se <- function(se) {
+    if (length(se) != length(beta)) se <- rep(NA_real_, length(beta))
+    se[!is.finite(se) | se <= 0] <- NA_real_
+    se
+  }
   for (i in seq_len(nsim)) {
     dat <- attempt(gen_data_uno(n, beta, tau, pbc_pool, shape, censoring))
     if (is.null(dat$error)) {
       rates[i, ] <- unlist(dat[colnames(rates)])
-      fits <- attempt(estimate_methods(dat, tau, methods, po_cd_ipcw_method))
+      fits <- attempt(estimate_methods(dat, tau, methods, po_cd_ipcw_method, correct_se))
+      if (!is.null(attr(fits, "checks"))) checks[i, ] <- attr(fits, "checks")[check_names]
     } else fits <- list(error = paste("generation:", dat$error))
     for (m in methods) {
       f <- if (!is.null(fits$error)) fits else fits[[m]]
       if (!is.null(f$error) || length(f$beta) != length(beta) || is_bad_beta(f$beta)) {
-        reason <- if (is.null(f$error)) "Invalid or missing coefficients" else f$error
-        stage <- "estimate"
-        affected <- names(beta)
-      } else {
-        estimates[[m]][i, ] <- f$beta
-        se <- f$se
-        if (length(se) != length(beta)) se <- rep(NA_real_, length(beta))
-        bad <- !is.finite(se) | se <= 0
-        se[bad] <- NA_real_
-        errors[[m]][i, ] <- se
-        if (!any(bad)) next
-        reason <- if (is.null(f$se_reason)) "Invalid sandwich SE" else f$se_reason
-        stage <- "SE"
-        affected <- names(beta)[bad]
+        status[i, m] <- "estimate failed"
+        log_failure(i, m, "estimate", names(beta),
+                    if (is.null(f$error)) "Invalid or missing coefficients" else f$error)
+        next
       }
-      failures[[length(failures) + 1L]] <- data.frame(Replicate = i, Estimator = m,
-        Stage = stage, Parameters = paste(affected, collapse = ";"), Reason = reason)
+      estimates[[m]][i, ] <- f$beta
+      errors[[m]][i, ] <- se <- clean_se(if (correct_se) f$se_adjusted else f$se)
+      reason <- if (correct_se) f$se_adjusted_reason else f$se_reason
+      status[i, m] <- if (anyNA(se)) "SE failed" else "ok"
+      if (anyNA(se)) log_failure(i, m, "SE", names(beta)[is.na(se)],
+                                 if (is.null(reason)) "Invalid sandwich SE" else reason)
+      if (!correct_se) next
+      if (!is.null(f$se_type)) se_type[i, m] <- f$se_type
+      working[[m]][i, ] <- se <- clean_se(f$se_working)
+      if (anyNA(se)) log_failure(i, m, "working SE", names(beta)[is.na(se)],
+                                 if (is.null(f$se_reason)) "Invalid sandwich SE" else f$se_reason)
     }
   }
-  list(beta = estimates, se = errors, rates = rates, failures = do.call(rbind, failures))
+  out <- list(beta = estimates, se = errors, rates = rates, failures = do.call(rbind, failures))
+  if (correct_se) out <- c(out, list(se_working = working, se_type = se_type, status = status,
+                                     checks = checks))
+  out
 }
 
 summ_one <- function(beta_mat, se_mat, beta_true, estimator, setting_row, z_crit = qnorm(.975)) {
@@ -835,9 +907,90 @@ summ_one <- function(beta_mat, se_mat, beta_true, estimator, setting_row, z_crit
   }))
 }
 
+# If the run stored adjusted SEs, Mean_SE, Coverage and N_se refer to them, and the
+# columns below add the variance type, its scope and the same summaries for the
+# working SE.
 summ_all <- function(res, setting_row, beta_true, z_crit = qnorm(.975)) {
-  do.call(rbind, lapply(names(res$beta), function(m)
-    summ_one(res$beta[[m]], res$se[[m]], beta_true, m, setting_row, z_crit)))
+  do.call(rbind, lapply(names(res$beta), function(m) {
+    out <- summ_one(res$beta[[m]], res$se[[m]], beta_true, m, setting_row, z_crit)
+    if (is.null(res$se_working)) return(out)
+    w <- summ_one(res$beta[[m]], res$se_working[[m]], beta_true, m, setting_row, z_crit)
+    out$Variance_type <- paste(unique(na.omit(res$se_type[, m])), collapse = "+")
+    out$Scope <- variance_scope(m, setting_row$Censoring)
+    out$Mean_SE_working <- w$Mean_SE
+    out$Coverage_working <- w$Coverage
+    out$N_se_working <- w$N_se
+    out
+  }))
+}
+
+# ---- Analytic against bootstrap SE (supplementary tables) ----
+
+# run_bootstrap_comparison()
+# reps data sets, each with its own seed first_seed + 1, ..., first_seed + reps.
+# Each gets the analytic SEs and the SD of the estimates over B subject-level
+# resamples, in which every step is repeated: pseudo-values, estimated strata,
+# censoring model, weights, starting value and moment scales.
+# Output: one list per data set with coefficient x method matrices.
+run_bootstrap_comparison <- function(reps, B, first_seed, n, beta, tau, pbc_pool, shape, censoring,
+                                     methods, po_cd_ipcw_method, cores = 1L) {
+  pool <- add_weibull_scales(pbc_pool, beta, shape, tau)
+  p <- length(beta)
+  collect <- function(fits, what) vapply(methods, function(m) {
+    x <- if (is.null(fits$error) && is.null(fits[[m]]$error)) fits[[m]][[what]]
+    if (length(x) == p && all(is.finite(x))) as.numeric(x) else rep(NA_real_, p)
+  }, numeric(p))
+  one <- function(r) {
+    set.seed(first_seed + r)
+    dat <- gen_data_uno(n, beta, tau, pool, shape, censoring)
+    fits <- estimate_methods(dat, tau, methods, po_cd_ipcw_method, correct_se = TRUE)
+    draws <- vapply(seq_len(B), function(b) {
+      k <- sample.int(n, replace = TRUE)
+      resample <- list(Z = dat$Z[k, , drop = FALSE], X = dat$X[k], Delta = dat$Delta[k],
+                       covariates = dat$covariates[k, , drop = FALSE], gs_group = dat$gs_group[k])
+      collect(attempt(estimate_methods(resample, tau, methods, po_cd_ipcw_method)), "beta")
+    }, matrix(0, p, length(methods)))
+    list(seed = first_seed + r, beta = collect(fits, "beta"), analytic = collect(fits, "se_adjusted"),
+         bootstrap = apply(draws, c(1, 2), sd, na.rm = TRUE),
+         boot_success = rowSums(is.finite(draws[1, , , drop = TRUE])))
+  }
+  res <- parallel::mclapply(seq_len(reps), function(r) attempt(one(r)), mc.cores = cores,
+                            mc.preschedule = FALSE, mc.set.seed = FALSE)
+  # A crashed worker loses its data set. The seed is fixed, so it can be repeated here.
+  lost <- which(!vapply(res, is.list, logical(1)))
+  if (length(lost)) message("Repeating data sets lost by a parallel worker: ", paste(lost, collapse = ", "))
+  res[lost] <- lapply(lost, function(r) attempt(one(r)))
+  for (r in seq_len(reps)) if (!is.null(res[[r]]$error)) stop("Data set ", r, ": ", res[[r]]$error)
+  res
+}
+
+# summ_bootstrap()
+# Every column of a row uses the same data sets: those where the method has an
+# estimate, an analytic SE and a bootstrap SE.
+summ_bootstrap <- function(res, setting_row, beta_true, B, z_crit = qnorm(.975)) {
+  arr <- function(key) simplify2array(lapply(res, `[[`, key))   # coefficient x method x data set
+  x <- lapply(c(beta = "beta", analytic = "analytic", bootstrap = "bootstrap"), arr)
+  boot_success <- arr("boot_success")
+  do.call(rbind, lapply(colnames(res[[1]]$beta), function(m) {
+    values <- lapply(x, function(a) matrix(a[, m, ], nrow = length(beta_true)))
+    ok <- lapply(values, function(v) colSums(is.finite(v)) == nrow(v))
+    use <- ok$beta & ok$analytic & colSums(values$analytic > 0) %in% length(beta_true) &
+      ok$bootstrap & colSums(values$bootstrap > 0) %in% length(beta_true)
+    do.call(rbind, lapply(seq_along(beta_true), function(j) {
+      truth <- beta_true[[j]]
+      est <- values$beta[j, use]
+      cover <- function(s) mean(abs(est - truth) <= z_crit * s)
+      a <- values$analytic[j, use]
+      b <- values$bootstrap[j, use]
+      data.frame(setting_row, Estimator = m, Parameter = names(beta_true)[j], True = truth,
+        N_datasets = length(res), N_est = sum(ok$beta), N_used = sum(use), Empirical_SD = sd(est),
+        SE_analytic = mean(a), SE_bootstrap = mean(b),
+        Ratio_analytic = mean(a) / sd(est), Ratio_bootstrap = mean(b) / sd(est),
+        Coverage_analytic = cover(a), Coverage_bootstrap = cover(b),
+        Analytic_vs_bootstrap = mean(a) / mean(b) - 1,
+        B = B, Boot_success_rate = mean(boot_success[m, use]) / B, row.names = NULL)
+    }))
+  }))
 }
 
 # make_wide_table()

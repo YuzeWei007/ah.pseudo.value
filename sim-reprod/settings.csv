@@ -1,9 +1,9 @@
-ID,Model,Weibull_shape,Censoring,Censoring_label,Seed
-1a,Model 1,1,none,(a) no censoring,2026
-1b,Model 1,1,independent,(b) independent censoring,2027
-1c,Model 1,1,group_specific,(c) group-specific censoring,2028
-1d,Model 1,1,covariate_dependent,(d) covariate-dependent censoring,2029
-2a,Model 2,2,none,(a) no censoring,2030
-2b,Model 2,2,independent,(b) independent censoring,2031
-2c,Model 2,2,group_specific,(c) group-specific censoring,2032
-2d,Model 2,2,covariate_dependent,(d) covariate-dependent censoring,2033
+ID,Model,Weibull_shape,Censoring,Censoring_label,Seed,Boot_seed
+1a,Model 1,1,none,(a) no censoring,2026,800000
+1b,Model 1,1,independent,(b) independent censoring,2027,900000
+1c,Model 1,1,group_specific,(c) group-specific censoring,2028,1000000
+1d,Model 1,1,covariate_dependent,(d) covariate-dependent censoring,2029,1100000
+2a,Model 2,2,none,(a) no censoring,2030,1200000
+2b,Model 2,2,independent,(b) independent censoring,2031,1300000
+2c,Model 2,2,group_specific,(c) group-specific censoring,2032,1400000
+2d,Model 2,2,covariate_dependent,(d) covariate-dependent censoring,2033,1500000

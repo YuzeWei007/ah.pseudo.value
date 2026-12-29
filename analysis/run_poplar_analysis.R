@@ -41,7 +41,12 @@
 #   5. full method comparison table
 #   6. treatment-effect table
 #   7. average-subject AH table
-#   8. primary table, bootstrap SEs and group descriptives (no raw fit archive)
+#   8. primary results, bootstrap SEs and group descriptives (no raw fit archive)
+# These go to POPLAR_OUTPUT_DIR, outside the repository.
+#
+# LaTeX tables (aggregate results only), written to POPLAR_TABLES_DIR (default tables/):
+#   table3.tex       main table, inference from the bootstrap
+#   supp_table3.tex  analytic against bootstrap standard errors
 # ============================================================
 
 rm(list = ls())
@@ -80,6 +85,7 @@ if (!file.exists(utility_file)) {
 }
 
 source(utility_file)
+source(file.path(project_dir, "R", "variance_correction.R"))
 
 excel_file <- Sys.getenv(
   "POPLAR_DATA_FILE",
@@ -99,6 +105,9 @@ output_dir <- Sys.getenv(
   unset = file.path(path.expand("~"), "AH_private_results", format(Sys.time(), "%Y%m%d_%H%M%S"))
 )
 dir.create(output_dir, recursive = TRUE, showWarnings = FALSE)
+tables_dir <- Sys.getenv("POPLAR_TABLES_DIR", unset = file.path(project_dir, "tables"))
+dir.create(tables_dir, recursive = TRUE, showWarnings = FALSE)
+tables_dir <- normalizePath(tables_dir)
 setwd(output_dir)
 
 excel_sheet <- "POPLAR_Clinical_Data"
@@ -387,7 +396,37 @@ fit_all_methods_real <- function(dat, selected_covariates, tau, primary_only = F
     names(fit$beta) <- names(fit$se) <- colnames(Z)
     fit
   })
-  list(Z = Z, qc_group = group, fits = fits)
+  out <- list(Z = Z, qc_group = group, fits = fits)
+  # Inputs reused by add_analytic_se(); they are not written to disk.
+  if (!primary_only) out <- c(out, list(time = time, event = event, ah = ah, ipcw = ipcw,
+                                        po = po, gs = gs, qc = qc))
+  out
+}
+
+# Replace the SE of every PO and GMM fit by the analytic SE, which includes the
+# second-order pseudo-observation term and the estimation of the censoring
+# distribution. The AH-Ind SE from ahreg() already includes the latter. For the QC
+# methods the fitted strata (qc_group) are treated as fixed. An SE that cannot be
+# computed is left missing and recorded as a fit issue.
+add_analytic_se <- function(fit_obj, dat, tau) {
+  usable <- function(m) if (is.null(fit_obj$fits[[m]]$error)) fit_obj$fits[[m]]$beta
+  for (pair in list(list("PO-only", "Stacked GMM", fit_obj$po, NULL, FALSE),
+                    list("PO-GS", "GMM-POGS", fit_obj$gs, dat$trt, FALSE),
+                    list("PO-GS-QC", "GMM-POGS-QC", fit_obj$qc, fit_obj$qc_group, TRUE))) {
+    if (!is.null(pair[[3]]$error)) next
+    v <- corrected_se(fit_obj$Z, fit_obj$time, fit_obj$event, tau, pair[[3]], fit_obj$ah,
+      fit_obj$ipcw, usable(pair[[1]]), usable(pair[[2]]), strata = pair[[4]],
+      strata_estimated = pair[[5]])
+    for (k in 1:2) {
+      m <- pair[[k]]
+      if (is.null(usable(m))) next
+      se <- v[[c("PO", "GMM")[k]]]
+      problem <- v[[c("PO_error", "GMM_error")[k]]]
+      fit_obj$fits[[m]]$se <- if (length(se) == ncol(fit_obj$Z)) se else rep(NA_real_, ncol(fit_obj$Z))
+      if (!is.null(problem)) fit_obj$fits[[m]]$error <- paste("Analytic SE:", problem)
+    }
+  }
+  fit_obj
 }
 
 bootstrap_primary <- function(dat, selected_covariates, tau, B, seed) {
@@ -659,6 +698,8 @@ fit_methods <- fit_all_methods_real(
   tau = tau
 )
 
+fit_methods <- add_analytic_se(fit_methods, dat, tau)
+
 method_table <- make_method_regression_table(
   fit_obj = fit_methods,
   display_labels = display_labels,
@@ -680,27 +721,62 @@ report$Bootstrap_SE_beta <- boot$se
 report$Bootstrap_success <- boot$success
 report$Bootstrap_B <- B
 report$Bootstrap_seed <- boot_seed
-report$Analytic_SE_type <- ifelse(report$Method == "AH-Ind", "KM-adjusted", "working sandwich")
-write.csv(report, "poplar_manuscript.csv", row.names = FALSE)
-# Use the analytic interval throughout; bootstrap SEs are a separate check on the log scale.
-rows <- vapply(seq_len(nrow(report)), function(i) {
+# Bootstrap-based Wald inference, in addition to the analytic columns above.
+boot_wald <- bootstrap_wald(report$Beta, report$Bootstrap_SE_beta, conf_level)
+report$Bootstrap_Lower_95 <- boot_wald$Lower
+report$Bootstrap_Upper_95 <- boot_wald$Upper
+report$Bootstrap_CI_length <- boot_wald$Upper - boot_wald$Lower
+report$Bootstrap_P_value <- boot_wald$P_value
+report$Bootstrap_inference_type <- "Wald, SD of log-coefficient bootstrap estimates"
+write.csv(report, "poplar_results.csv", row.names = FALSE)
+row_labels <- function(i) {
+  variable <- gsub(">=", "$\\geq$ ", report$Variable[i], fixed = TRUE)
+  name <- if (i == 1 || report$Method[i-1] != report$Method[i]) report$Method[i] else ""
+  c(name, variable)
+}
+show_p <- function(p) ifelse(is.finite(p), paste0("$", format_p(p), "$"), "--")
+# Main table: bootstrap SEs are used for all inference.
+boot_rows <- vapply(seq_len(nrow(report)), function(i) {
   r <- report[i, ]
-  variable <- gsub(">=", "$\\geq$ ", r$Variable, fixed = TRUE)
-  name <- if (i == 1 || report$Method[i-1] != r$Method) r$Method else ""
-  paste0(paste(name, variable, sprintf("%.4f", r$Exp_beta), r$CI_95,
-               sprintf("%.4f", r$CI_length), paste0("$", r$P_value_print, "$"),
-               sprintf("%.4f", r$SE), sprintf("%.4f", r$Bootstrap_SE_beta),
+  paste0(paste(row_labels(i)[1], row_labels(i)[2], sprintf("%.4f", r$Exp_beta),
+               sprintf("%.4f", r$Bootstrap_SE_beta),
+               sprintf("(%.3f-%.3f)", r$Bootstrap_Lower_95, r$Bootstrap_Upper_95),
+               sprintf("%.4f", r$Bootstrap_CI_length),
+               show_p(r$Bootstrap_P_value),
                r$Bootstrap_success, sep = " & "), " \\\\")
 }, character(1))
-writeLines(c("\\begin{table}[htbp]\\centering",
-  paste0("\\caption{POPLAR overall survival at 20 months. The intercept is a baseline AH ",
-    "per month; other estimates are AH ratios. Analytic 95\\% intervals and lengths are ",
-    "on the exponentiated scale. SEs are on the coefficient scale. ",
-    "Bootstrap successes out of ", B, " resamples.}"),
-  "\\label{tab:poplar}",
+writeLines(c("% Generated by analysis/run_poplar_analysis.R", "\\begin{table}[htbp]\\centering",
+  paste0("\\caption{POPLAR overall survival at 20 months, with inference based on the subject-level ",
+    "bootstrap for every method. Each of ", B, " resamples repeats the censoring model, quartile ",
+    "groups, pseudo-values, weights and fit. Intervals and $P$ values are Wald type, using the ",
+    "bootstrap SE of the coefficient; intervals and lengths are on the exponentiated scale. ",
+    "Success is the number of resamples in which the method could be fitted; only these are used.}"),
+  "\\label{tab:real-data-results}",
+  "\\resizebox{\\linewidth}{!}{\\begin{tabular}{llrrrrrr}\\toprule",
+  "Method & Term & $\\exp(\\hat\\beta)$ & Bootstrap SE & 95\\% CI & Length & $P$ & Success \\\\",
+  "\\midrule", boot_rows, "\\bottomrule\\end{tabular}}\\end{table}"), file.path(tables_dir, "table3.tex"))
+# Supplementary table: analytic against bootstrap SE.
+supp_rows <- vapply(seq_len(nrow(report)), function(i) {
+  r <- report[i, ]
+  paste0(paste(row_labels(i)[1], row_labels(i)[2], sprintf("$%.4f$", round(r$Beta, 4) + 0),
+               sprintf("%.4f", r$SE), sprintf("%.4f", r$Bootstrap_SE_beta),
+               sprintf("$%.1f$", round(100 * (r$SE / r$Bootstrap_SE_beta - 1), 1) + 0),
+               show_p(r$P_value), show_p(r$Bootstrap_P_value),
+               r$Bootstrap_success, sep = " & "), " \\\\")
+}, character(1))
+writeLines(c("% Generated by analysis/run_poplar_analysis.R", "\\begin{table}[htbp]\\centering",
+  paste0("\\caption{POPLAR overall survival at 20 months: analytic and bootstrap standard errors of ",
+    "$\\hat\\beta$. The bootstrap repeats every estimation step in ", B, " subject-level resamples. ",
+    "Difference: relative difference of the analytic from the bootstrap standard error. $P$ values ",
+    "are Wald type. Success is the number of resamples in which the method could be fitted. For ",
+    "PO-GS-QC and GMM-POGS-QC the analytic standard error treats the estimated strata as fixed.}"),
+  "\\label{tab:supp-poplar-se}",
   "\\resizebox{\\linewidth}{!}{\\begin{tabular}{llrrrrrrr}\\toprule",
-  "Method & Term & $\\exp(\\hat\\beta)$ & 95\\% CI & Length & $P$ & Analytic SE & Bootstrap SE & Success \\\\",
-  "\\midrule", rows, "\\bottomrule\\end{tabular}}\\end{table}"), "poplar_manuscript.tex")
+  " & & & \\multicolumn{2}{c}{SE} & & \\multicolumn{2}{c}{$P$} & \\\\",
+  "\\cmidrule(lr){4-5}\\cmidrule(lr){7-8}",
+  "Method & Term & $\\hat\\beta$ & Analytic & Bootstrap & Difference (\\%) & Analytic & Bootstrap & Success \\\\",
+  "\\midrule", supp_rows, "\\bottomrule\\end{tabular}}\\end{table}"),
+  file.path(tables_dir, "supp_table3.tex"))
 if (is.null(boot$failures)) boot$failures <- data.frame(Draw=integer(), Method=character(), Reason=character())
 write.csv(boot$failures, "bootstrap_failures.csv", row.names = FALSE)
 if (any(boot$success < B)) warning("Review failed bootstrap fits before interpreting SEs")
@@ -791,4 +867,5 @@ write.csv(
   row.names = FALSE
 )
 
-message("Local aggregate outputs saved to ", getwd())
+message("Aggregate results saved to ", getwd())
+message("table3.tex and supp_table3.tex written to ", tables_dir)
